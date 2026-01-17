@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "ai.haltstate"
-version = "1.0.0"
+version = "0.2.0"
 
 repositories {
     mavenCentral()
@@ -41,4 +41,3 @@ task<JavaExec>("runVerify") {
     environment("HALTSTATE_API_KEY", System.getenv("HALTSTATE_API_KEY"))
     environment("HALTSTATE_BASE_URL", System.getenv("HALTSTATE_BASE_URL") ?: "http://localhost:7860")
 }
-
