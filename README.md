@@ -18,6 +18,7 @@ import ai.haltstate.exception.ApprovalPending;
 import ai.haltstate.model.CheckResult;
 import ai.haltstate.GuardContext;
 
+import java.time.Duration;
 import java.util.Map;
 
 public class Example {
