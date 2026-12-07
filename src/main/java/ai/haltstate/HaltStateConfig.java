@@ -1,6 +1,7 @@
 package ai.haltstate;
 
 import java.time.Duration;
+import java.util.UUID;
 
 
 /**
@@ -14,6 +15,7 @@ public class HaltStateConfig {
     private final boolean failOpen;
     private final int retryCount;
     private final String agentId;
+    private final String idempotencyEpoch;
     private final boolean enableKillSwitch;
     private final Duration killSwitchInterval;
 
@@ -25,6 +27,7 @@ public class HaltStateConfig {
         this.failOpen = builder.failOpen;
         this.retryCount = builder.retryCount;
         this.agentId = builder.agentId;
+        this.idempotencyEpoch = builder.idempotencyEpoch;
         this.enableKillSwitch = builder.enableKillSwitch;
         this.killSwitchInterval = builder.killSwitchInterval;
     }
@@ -56,6 +59,7 @@ public class HaltStateConfig {
     public boolean isFailOpen() { return failOpen; }
     public int getRetryCount() { return retryCount; }
     public String getAgentId() { return agentId; }
+    public String getIdempotencyEpoch() { return idempotencyEpoch; }
     public boolean isEnableKillSwitch() { return enableKillSwitch; }
     public Duration getKillSwitchInterval() { return killSwitchInterval; }
 
@@ -67,6 +71,7 @@ public class HaltStateConfig {
         private boolean failOpen;
         private int retryCount;
         private String agentId;
+        private String idempotencyEpoch;
         private boolean enableKillSwitch;
         private Duration killSwitchInterval;
 
@@ -87,6 +92,7 @@ public class HaltStateConfig {
             
             this.retryCount = 2;
             this.agentId = "default";
+            this.idempotencyEpoch = null;
             this.enableKillSwitch = false;
             this.killSwitchInterval = Duration.ofSeconds(30);
         }
@@ -125,6 +131,43 @@ public class HaltStateConfig {
         public Builder agentId(String agentId) {
             this.agentId = agentId;
             return this;
+        }
+
+        /**
+         * Configure the operator-issued replay-ledger activation epoch.
+         *
+         * When set, guard calls without an explicit idempotency key generate a
+         * key in the {@code hsr1:<epoch>:<uuid>} namespace. Explicit caller
+         * keys are never transformed.
+         */
+        public Builder idempotencyEpoch(String idempotencyEpoch) {
+            this.idempotencyEpoch =
+                canonicalizeIdempotencyEpoch(idempotencyEpoch);
+            return this;
+        }
+
+        private String canonicalizeIdempotencyEpoch(String idempotencyEpoch) {
+            if (idempotencyEpoch == null) {
+                return null;
+            }
+
+            final UUID parsed;
+            try {
+                parsed = UUID.fromString(idempotencyEpoch);
+            } catch (IllegalArgumentException error) {
+                throw new IllegalArgumentException(
+                    "Idempotency epoch must be a canonical UUID",
+                    error
+                );
+            }
+
+            String canonical = parsed.toString();
+            if (!canonical.equalsIgnoreCase(idempotencyEpoch)) {
+                throw new IllegalArgumentException(
+                    "Idempotency epoch must be a canonical UUID"
+                );
+            }
+            return canonical;
         }
 
         public Builder enableKillSwitch(boolean enableKillSwitch) {

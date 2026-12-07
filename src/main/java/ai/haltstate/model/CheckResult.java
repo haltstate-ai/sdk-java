@@ -19,6 +19,13 @@ public class CheckResult {
     private String requestId;
     @JsonProperty("approval_id")
     private String approvalId;
+    @JsonProperty("evidence_id") private String evidenceId;
+    private EvidenceContext evidenceContext;
+    private String action;
+    private String agentId;
+    private AttachmentReceipt inputCapture;
+    private AttachmentReceipt outputCapture;
+    private String captureState;
 
     // Getters and Setters
     public Decision getDecision() { return decision; }
@@ -38,6 +45,20 @@ public class CheckResult {
 
     public String getApprovalId() { return approvalId; }
     public void setApprovalId(String approvalId) { this.approvalId = approvalId; }
+    public String getEvidenceId() { return evidenceId; }
+    public void setEvidenceId(String evidenceId) { this.evidenceId = evidenceId; }
+    public EvidenceContext getEvidenceContext() { return evidenceContext; }
+    public void setEvidenceContext(EvidenceContext evidenceContext) { this.evidenceContext = evidenceContext; }
+    public String getAction() { return action; }
+    public void setAction(String action) { this.action = action; }
+    public String getAgentId() { return agentId; }
+    public void setAgentId(String agentId) { this.agentId = agentId; }
+    public AttachmentReceipt getInputCapture() { return inputCapture; }
+    public void setInputCapture(AttachmentReceipt value) { inputCapture = value; }
+    public AttachmentReceipt getOutputCapture() { return outputCapture; }
+    public void setOutputCapture(AttachmentReceipt value) { outputCapture = value; }
+    public String getCaptureState() { return captureState; }
+    public void setCaptureState(String value) { captureState = value; }
 
     // Computed properties
     public boolean isAllowed() { return decision == Decision.ALLOW; }

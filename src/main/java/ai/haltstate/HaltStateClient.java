@@ -21,9 +21,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -38,6 +42,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.Set;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 /**
  * Main client for the HaltState SDK.
@@ -74,6 +79,11 @@ public class HaltStateClient implements AutoCloseable {
         }
     }
 
+    /** Return the immutable client configuration. It contains the API key. */
+    public HaltStateConfig getConfig() {
+        return config;
+    }
+
     // --- Core Methods ---
 
     public CheckResult check(String action, Map<String, Object> params) {
@@ -81,6 +91,9 @@ public class HaltStateClient implements AutoCloseable {
     }
 
     public CheckResult check(String action, Map<String, Object> params, String agentId) {
+        return check(action, params, agentId, null);
+    }
+    public CheckResult check(String action, Map<String, Object> params, String agentId, EvidenceContext evidenceContext) {
         ensureKillSwitchNotTriggered();
         String effectiveAgentId = agentId != null ? agentId : config.getAgentId();
         
@@ -88,9 +101,17 @@ public class HaltStateClient implements AutoCloseable {
         body.put("agent_id", effectiveAgentId);
         body.put("action", action);
         body.put("params", params);
+        EvidenceContext context = evidenceContext != null ? evidenceContext : new EvidenceContext(UUID.randomUUID().toString());
+        if (context.correlation_id == null || context.correlation_id.isBlank()) context.correlation_id = UUID.randomUUID().toString();
+        body.put("evidence_context", context);
 
         try {
             CheckResult result = post("/api/sentinel/action/check", body, CheckResult.class);
+            result.setEvidenceContext(context); result.setAction(action); result.setAgentId(effectiveAgentId);
+            if (evidenceContext != null) {
+                AttachmentReceipt capture=captureSafeFields(result.getEvidenceId(),effectiveAgentId,action,"input",params);
+                result.setInputCapture(capture); if (capture!=null) result.setCaptureState(capture.state);
+            }
             if (result != null && result.isRequiresApproval() && result.getApprovalId() != null) {
                 pendingApprovals.add(result.getApprovalId());
             }
@@ -101,6 +122,7 @@ public class HaltStateClient implements AutoCloseable {
                 CheckResult result = new CheckResult();
                 result.setDecision(CheckResult.Decision.ALLOW);
                 result.setReason("Fail-open: Connection error ignored");
+                result.setEvidenceContext(context); result.setAction(action); result.setAgentId(effectiveAgentId);
                 return result;
             }
             throw e;
@@ -116,47 +138,212 @@ public class HaltStateClient implements AutoCloseable {
      * Instead, we'll return a GuardContext object that implements AutoCloseable.
      */
     public GuardContext guard(String action, Map<String, Object> params, String idempotencyKey) {
-        return guard(action, params, idempotencyKey, null);
+        return guard(action, params, idempotencyKey, null, null, null);
     }
 
     public GuardContext guard(String action, Map<String, Object> params, String idempotencyKey, String agentId) {
+        return guard(action, params, idempotencyKey, agentId, null, null);
+    }
+
+    public GuardContext guard(
+        String action,
+        Map<String, Object> params,
+        String idempotencyKey,
+        String agentId,
+        String resource,
+        String riskClass
+    ) {
+        return guard(action, params, idempotencyKey, agentId, resource, riskClass, null);
+    }
+
+    /** Additive guard overload; context is audit metadata, never policy input. */
+    public GuardContext guard(
+        String action,
+        Map<String, Object> params,
+        String idempotencyKey,
+        String agentId,
+        String resource,
+        String riskClass,
+        EvidenceContext evidenceContext
+    ) {
         ensureKillSwitchNotTriggered();
+        rejectBlankOptional("idempotencyKey", idempotencyKey);
+        rejectBlankOptional("agentId", agentId);
+        rejectBlankOptional("resource", resource);
+        rejectBlankOptional("riskClass", riskClass);
         String effectiveAgentId = agentId != null ? agentId : config.getAgentId();
+        if (effectiveAgentId == null || effectiveAgentId.isBlank()) {
+            throw new HaltStateError("agentId must be a nonblank string");
+        }
+        String effectiveIdempotencyKey =
+            resolveGuardIdempotencyKey(idempotencyKey);
         
         Map<String, Object> body = new HashMap<>();
         body.put("agent_id", effectiveAgentId);
         body.put("action", action);
         body.put("params", params);
-        if (idempotencyKey != null) {
-            body.put("idempotency_key", idempotencyKey);
+        EvidenceContext context = evidenceContext != null ? evidenceContext : new EvidenceContext(UUID.randomUUID().toString());
+        if (context.correlation_id == null || context.correlation_id.isBlank()) context.correlation_id = UUID.randomUUID().toString();
+        body.put("evidence_context", context);
+        if (effectiveIdempotencyKey != null) {
+            body.put("idempotency_key", effectiveIdempotencyKey);
+        }
+        if (resource != null) {
+            body.put("resource", resource);
+        }
+        if (riskClass != null) {
+            body.put("risk_class", riskClass);
         }
 
         // Response format for guard is different:
         // { "status": "allowed|denied|pending|expired", ... }
         GuardResponse response = post("/api/sentinel/action/guard", body, GuardResponse.class);
+        if (response == null || response.status == null) {
+            throw new HaltStateError("Unknown guard status: null");
+        }
 
         if ("pending".equals(response.status)) {
             if (response.approvalId != null) {
                 pendingApprovals.add(response.approvalId);
             }
-            throw new ApprovalPending(response.approvalId, idempotencyKey, action);
+            throw new ApprovalPending(
+                response.approvalId,
+                effectiveIdempotencyKey,
+                action
+            );
         }
         if ("denied".equals(response.status)) {
             throw new ActionDenied(response.reason, response.policyId);
         }
         if ("expired".equals(response.status)) {
-            throw new ActionExpired(idempotencyKey);
+            throw new ActionExpired(effectiveIdempotencyKey);
+        }
+        if ("already_started".equals(response.status) || "completed".equals(response.status)) {
+            throw new ActionAlreadyStarted(
+                response.status,
+                effectiveIdempotencyKey,
+                action,
+                response.operationId,
+                response.outcome,
+                response.reason
+            );
+        }
+        if ("allowed".equals(response.status) || "approved".equals(response.status)) {
+            validateExecutableGuardResponse(
+                response,
+                effectiveIdempotencyKey
+            );
+        }
+        if ("governance_inactive".equals(response.status)) {
+            throw new ActionDenied(
+                response.reason == null
+                    ? "governance_inactive"
+                    : response.reason,
+                null
+            );
+        }
+        if (!"allowed".equals(response.status) && !"approved".equals(response.status)) {
+            throw new HaltStateError("Unknown guard status: " + response.status);
         }
 
         // If allowed, create Permit
         Permit permit = new Permit();
         permit.setApprovalId(response.approvalId);
         permit.setAction(action);
-        permit.setIdempotencyKey(idempotencyKey);
+        permit.setAgentId(effectiveAgentId);
+        permit.setIdempotencyKey(effectiveIdempotencyKey);
         permit.setApprovedAt(response.approvedAt);
         permit.setApprover(response.approver);
+        permit.setOperationId(response.operationId);
+        permit.setPolicyId(response.policyId);
+        permit.setPolicyVersion(response.policyVersion);
+        permit.setDecisionEventId(response.decisionEventId);
+        permit.setResource(response.resource);
+        permit.setRiskClass(response.riskClass);
+        permit.setPermitToken(response.permitToken);
+        permit.setPermitExpiresAt(response.permitExpiresAt);
+        permit.setEvidenceContext(context);
+        permit.setEvidenceId(response.evidenceId);
+        permit.setGovernanceActive(true);
+        permit.validateForExecution();
+
+        if (evidenceContext != null) {
+            AttachmentReceipt capture=captureSafeFields(response.evidenceId,effectiveAgentId,action,"input",params);
+            permit.setInputCapture(capture); if (capture!=null) permit.setCaptureState(capture.state);
+        }
 
         return new GuardContext(this, permit, effectiveAgentId);
+    }
+
+    private void rejectBlankOptional(String name, String value) {
+        if (value != null && value.isBlank()) {
+            throw new HaltStateError(name + " must be omitted or nonblank");
+        }
+    }
+
+    private String resolveGuardIdempotencyKey(String idempotencyKey) {
+        if (idempotencyKey != null) {
+            return idempotencyKey;
+        }
+        String epoch = config.getIdempotencyEpoch();
+        if (epoch == null) {
+            return null;
+        }
+        return "hsr1:" + epoch + ":" + UUID.randomUUID();
+    }
+
+    private void validateExecutableGuardResponse(
+        GuardResponse response,
+        String idempotencyKey
+    ) {
+        List<String> missing = new ArrayList<>();
+        requireNonBlank(missing, "operation_id", response.operationId);
+        requireNonBlank(missing, "policy_version", response.policyVersion);
+        requireNonBlank(missing, "decision_event_id", response.decisionEventId);
+        requireNonBlank(missing, "resource", response.resource);
+        requireNonBlank(missing, "risk_class", response.riskClass);
+        requireNonBlank(missing, "permit_token", response.permitToken);
+        requireNonBlank(missing, "permit_expires_at", response.permitExpiresAt);
+        if ("approved".equals(response.status)) {
+            requireNonBlank(missing, "approval_id", response.approvalId);
+        }
+        if (!missing.isEmpty()) {
+            throw new HaltStateError(
+                "Executable guard response is missing governed metadata: "
+                    + String.join(", ", missing)
+            );
+        }
+        if (
+            !isCanonicalUuid(response.operationId)
+                || !isCanonicalUuid(response.decisionEventId)
+                || (
+                    "approved".equals(response.status)
+                        && !isCanonicalUuid(response.approvalId)
+                )
+        ) {
+            throw new HaltStateError(
+                "Executable guard response has invalid UUID authority metadata"
+            );
+        }
+
+        final Instant expiresAt;
+        try {
+            expiresAt = OffsetDateTime.parse(response.permitExpiresAt).toInstant();
+        } catch (DateTimeParseException e) {
+            throw new HaltStateError(
+                "Executable guard response has invalid permit_expires_at",
+                e
+            );
+        }
+        if (!expiresAt.isAfter(Instant.now())) {
+            throw new ActionExpired(idempotencyKey);
+        }
+    }
+
+    private void requireNonBlank(List<String> missing, String name, String value) {
+        if (value == null || value.isBlank()) {
+            missing.add(name);
+        }
     }
     
     public void report(CheckResult checkResult, String status, Map<String, Object> result) {
@@ -164,17 +351,37 @@ public class HaltStateClient implements AutoCloseable {
     }
 
     public void report(CheckResult checkResult, String status, Map<String, Object> result, String agentId, String action) {
-         String effectiveAgentId = agentId != null ? agentId : config.getAgentId();
+         AttachmentReceipt capture=reportWithCapture(checkResult,status,result,agentId,action);
+         checkResult.setOutputCapture(capture); if(capture!=null)checkResult.setCaptureState(capture.state);
+    }
+
+    public AttachmentReceipt reportWithCapture(CheckResult checkResult, String status, Map<String, Object> result) {
+        return reportWithCapture(checkResult,status,result,null,null);
+    }
+
+    public AttachmentReceipt reportWithCapture(CheckResult checkResult, String status, Map<String, Object> result, String agentId, String action) {
+         String checkedAgentId = checkResult.getAgentId();
+         String effectiveAgentId = agentId != null
+             ? agentId
+             : checkedAgentId != null && !checkedAgentId.isBlank()
+                 ? checkedAgentId
+                 : config.getAgentId();
          Map<String, Object> body = new HashMap<>();
          body.put("request_id", checkResult.getRequestId());
          body.put("agent_id", effectiveAgentId);
-         body.put("action", action); // Optional if in checkResult, but explicit is good
+         body.put("action", action != null ? action : checkResult.getAction());
          body.put("status", status);
          body.put("decision", checkResult.getDecision());
          body.put("policy_id", checkResult.getPolicyId());
          body.put("result", result);
+         body.put("evidence_context", checkResult.getEvidenceContext());
 
-         // Best effort - fire and forget (async) or swallow exception
+         Map<String,Object> safe=safeContent("output",result);
+         if (!safe.isEmpty() && checkResult.getEvidenceId()!=null) {
+             try { post("/api/sentinel/action/report",body,Void.class); return captureSafeFields(checkResult.getEvidenceId(),effectiveAgentId,(String)body.get("action"),"output",result); }
+             catch(Exception ignored){ AttachmentReceipt failed=new AttachmentReceipt(); failed.state="error"; failed.error="action report failed before capture"; return failed; }
+         }
+         // Existing best-effort path when there is no capture content.
          CompletableFuture.runAsync(() -> {
              try {
                 post("/api/sentinel/action/report", body, Void.class);
@@ -182,6 +389,51 @@ public class HaltStateClient implements AutoCloseable {
                  // Ignore
              }
          });
+         return null;
+    }
+
+    /** Explicit capture receipt/error; it does not share report's best-effort swallowing. */
+    public AttachmentReceipt attachEvidence(CheckResult checkResult, String attachmentId, byte[] content, String contentKind) {
+        AttachmentReceipt failed = new AttachmentReceipt();
+        if (checkResult.getEvidenceId() == null || checkResult.getAgentId() == null) { failed.state = "error"; failed.error = "check result lacks persisted evidence context"; return failed; }
+        try {
+            Map<String, Object> body = new HashMap<>();
+            body.put("attachment_id", attachmentId); body.put("evidence_id", checkResult.getEvidenceId()); body.put("agent_id", checkResult.getAgentId()); body.put("content_kind", contentKind); body.put("content_base64", java.util.Base64.getEncoder().encodeToString(content));
+            return post("/api/haltstate/evidence/attachments", body, AttachmentReceipt.class);
+        } catch (Exception ignored) { failed.state = "error"; failed.error = "attachment capture failed"; return failed; }
+    }
+
+    private Map<String,Object> safeContent(String direction, Map<String,Object> values) {
+        Map<String,Object> safe=new HashMap<>(); if(values==null)return safe;
+        List<String> allowed="output".equals(direction)?List.of("post_id","comment_id","tweet_id","reply_id","message_id","resource_id","url"):List.of("title","content");
+        for(String key:allowed){Object value=values.get(key);if(value instanceof String && !((String)value).isBlank())safe.put(key,value);}
+        return safe;
+    }
+
+    private AttachmentReceipt captureSafeFields(String evidenceId,String agentId,String action,String direction,Map<String,Object> values) {
+        Map<String,Object> safe=safeContent(direction,values); if(evidenceId==null||evidenceId.isBlank()||safe.isEmpty())return null;
+        try {
+            byte[] content=mapper.writeValueAsBytes(safe); String seed=evidenceId+"\0"+direction+"\0"+action;
+            byte[] digest=MessageDigest.getInstance("SHA-256").digest(seed.getBytes(StandardCharsets.UTF_8)); StringBuilder hex=new StringBuilder(); for(int i=0;i<16;i++)hex.append(String.format("%02x",digest[i]));
+            Map<String,Object> body=new HashMap<>();body.put("attachment_id","sdk-"+direction+"-"+hex);body.put("evidence_id",evidenceId);body.put("agent_id",agentId);body.put("content_kind",direction);body.put("content_base64",java.util.Base64.getEncoder().encodeToString(content));
+            return post("/api/haltstate/evidence/attachments",body,AttachmentReceipt.class);
+        } catch(Exception ignored) { AttachmentReceipt failed=new AttachmentReceipt();failed.state="error";failed.error="attachment capture failed";return failed; }
+    }
+
+    /** Record one non-governance observation with a stable caller event ID. */
+    public ObservationReceipt recordObservation(Observation observation) {
+        if (observation == null) throw new IllegalArgumentException("observation is required");
+        if (observation.getAgentId() == null || observation.getAgentId().isBlank() || observation.getEventId() == null || observation.getEventId().isBlank() || observation.getAction() == null || observation.getAction().isBlank()) throw new IllegalArgumentException("agent_id, event_id, and action are required");
+        if (!List.of("input","output","event").contains(observation.getDirection())) throw new IllegalArgumentException("direction must be input, output, or event");
+        byte[] content=observation.getContent(); if (content != null && content.length > 256*1024) throw new IllegalArgumentException("observation content exceeds the 256 KiB limit");
+        for (String key : observation.getEvidenceContext().keySet()) if (!List.of("activity_id","correlation_id","conversation_id","message_id","customer_reference","request_id","operation_id").contains(key)) throw new IllegalArgumentException("evidence context key is invalid");
+        for (ExternalReference reference : observation.getExternalReferences()) if (!List.of("url","post_id","comment_id","message_id","resource_id").contains(reference.getKind()) || reference.getValue()==null || reference.getValue().isBlank()) throw new IllegalArgumentException("external reference is invalid");
+        Map<String,Object> body=new HashMap<>(); body.put("agent_id",observation.getAgentId()); body.put("event_id",observation.getEventId()); body.put("action",observation.getAction()); body.put("direction",observation.getDirection()); body.put("evidence_context",observation.getEvidenceContext()); body.put("external_references",observation.getExternalReferences());
+        if (observation.getOccurredAt()!=null) body.put("occurred_at",observation.getOccurredAt());
+        if (content!=null) body.put("content_base64",java.util.Base64.getEncoder().encodeToString(content));
+        ObservationReceipt receipt=post("/api/haltstate/evidence/observations",body,ObservationReceipt.class);
+        if (receipt==null || receipt.getEvidenceId()==null || receipt.getEvidenceId().isBlank() || receipt.getActivityId()==null || receipt.getActivityId().isBlank() || !"recorded".equals(receipt.getRecordState()) || !"not_evaluated".equals(receipt.getGovernanceState()) || !List.of("available","disabled","not_submitted","error").contains(receipt.getContentState())) throw new HaltStateError("Observation response did not include a valid receipt");
+        return receipt;
     }
 
     public ApprovalDecision waitForApproval(String approvalId) {
@@ -272,24 +524,133 @@ public class HaltStateClient implements AutoCloseable {
         return pendingApprovals.size();
     }
     
-    // Package-private for GuardContext
-    void reportGuardOutcome(String idempotencyKey, String action, String agentId, boolean success, String error) {
+    /**
+     * Resume or retry one exact durable outcome envelope.
+     *
+     * Reuse the same permit, reportId, outcome, result, and error on every
+     * retry. The returned receipt is the confirmation boundary.
+     */
+    public GuardReceipt reportGuardOutcome(
+        Permit permit,
+        String reportId,
+        String outcome,
+        Map<String, Object> result,
+        String error
+    ) {
+         if (permit == null) {
+             throw new HaltStateError("permit is required");
+         }
+         permit.validateGovernedAuthority();
+         if (!isCanonicalUuid(reportId)) {
+             throw new HaltStateError("reportId must be a canonical UUID");
+         }
+         if (!"success".equals(outcome) && !"error".equals(outcome)) {
+             throw new HaltStateError("outcome must be success or error");
+         }
          Map<String, Object> body = new HashMap<>();
-         body.put("idempotency_key", idempotencyKey);
-         body.put("action", action);
-         body.put("agent_id", agentId);
-         body.put("outcome", success ? "success" : "error");
+         body.put("idempotency_key", permit.getIdempotencyKey());
+         body.put("action", permit.getAction());
+         body.put("agent_id", permit.getAgentId());
+         body.put("resource", permit.getResource());
+         body.put("risk_class", permit.getRiskClass());
+         body.put("permit_token", permit.getPermitToken());
+         body.put("report_id", reportId);
+         body.put("outcome", outcome);
+         if (permit.getEvidenceContext() != null) body.put("evidence_context", permit.getEvidenceContext());
+         if (result != null) {
+             body.put("result", result);
+         }
          if (error != null) {
              body.put("error", error);
          }
-         
-         CompletableFuture.runAsync(() -> {
-             try {
-                post("/api/sentinel/action/guard/report", body, Void.class);
-             } catch (Exception e) {
-                 // Ignore
+
+         Exception lastError = null;
+         try {
+             for (int attempt = 0; attempt <= config.getRetryCount(); attempt++) {
+                 GuardReportResponse receipt = post(
+                     "/api/sentinel/action/guard/report",
+                     body,
+                     GuardReportResponse.class
+                 );
+                 try {
+                     validateGuardReportReceipt(receipt);
+                     GuardReceipt accepted = new GuardReceipt(
+                         true,
+                         receipt.receiptEventId,
+                         receipt.receiptHash,
+                         receipt.duplicate.booleanValue(),
+                         reportId,
+                         receipt.evidenceId
+                     );
+                     AttachmentReceipt capture=captureSafeFields(receipt.evidenceId!=null?receipt.evidenceId:permit.getEvidenceId(),permit.getAgentId(),permit.getAction(),"output",result);
+                     accepted.setOutputCapture(capture); if(capture!=null)accepted.setCaptureState(capture.state);
+                     return accepted;
+                 } catch (HaltStateError invalidReceipt) {
+                     lastError = invalidReceipt;
+                 }
              }
-         });
+         } catch (Exception e) {
+             lastError = e;
+         }
+         throw new OutcomeReportError(
+             "Unable to confirm durable guard outcome receipt",
+             permit.getIdempotencyKey(),
+             reportId,
+             lastError
+         );
+    }
+
+    /** Additive explicit start helper retaining the guard's original audit context. */
+    public Map<String, Object> startEvidenceGuardAction(Permit permit, String startId) {
+        if (permit == null) throw new HaltStateError("permit is required");
+        permit.validateForExecution();
+        if (!isCanonicalUuid(startId)) throw new HaltStateError("startId must be a canonical UUID");
+        Map<String, Object> body = new HashMap<>();
+        body.put("idempotency_key", permit.getIdempotencyKey()); body.put("action", permit.getAction());
+        body.put("agent_id", permit.getAgentId()); body.put("resource", permit.getResource());
+        body.put("risk_class", permit.getRiskClass()); body.put("permit_token", permit.getPermitToken()); body.put("start_id", startId);
+        if (permit.getEvidenceContext() != null) body.put("evidence_context", permit.getEvidenceContext());
+        return post("/api/sentinel/action/guard/start", body, Map.class);
+    }
+
+    /** Explicit capture from the persisted guard decision; it never runs check again. */
+    public AttachmentReceipt attachEvidenceForGuard(Permit permit, String attachmentId, byte[] content, String contentKind) {
+        AttachmentReceipt failed = new AttachmentReceipt();
+        if (permit == null || permit.getEvidenceId() == null || permit.getAgentId() == null) { failed.state = "error"; failed.error = "guard result lacks persisted evidence reference"; return failed; }
+        try {
+            Map<String, Object> body = new HashMap<>();
+            body.put("attachment_id", attachmentId); body.put("evidence_id", permit.getEvidenceId()); body.put("agent_id", permit.getAgentId()); body.put("content_kind", contentKind); body.put("content_base64", java.util.Base64.getEncoder().encodeToString(content));
+            return post("/api/haltstate/evidence/attachments", body, AttachmentReceipt.class);
+        } catch (Exception error) { failed.state = "error"; failed.error = "attachment capture failed"; return failed; }
+    }
+
+    private void validateGuardReportReceipt(GuardReportResponse receipt) {
+        if (
+            receipt == null
+                || receipt.received == null
+                || !receipt.received.isBoolean()
+                || !receipt.received.booleanValue()
+                || !isCanonicalUuid(receipt.receiptEventId)
+                || receipt.receiptHash == null
+                || receipt.receiptHash.isBlank()
+                || receipt.duplicate == null
+                || !receipt.duplicate.isBoolean()
+        ) {
+            throw new HaltStateError(
+                "Guard outcome response did not include a valid durable receipt"
+            );
+        }
+    }
+
+    private boolean isCanonicalUuid(String value) {
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        try {
+            return UUID.fromString(value).toString().equalsIgnoreCase(value);
+        } catch (IllegalArgumentException error) {
+            return false;
+        }
     }
 
     private void runApprovalStream(int catchUpHours) {
@@ -605,10 +966,28 @@ public class HaltStateClient implements AutoCloseable {
         public String approver;
         public String reason;
         @JsonProperty("policy_id") public String policyId;
+        @JsonProperty("operation_id") public String operationId;
+        @JsonProperty("policy_version") public String policyVersion;
+        @JsonProperty("decision_event_id") public String decisionEventId;
+        public String resource;
+        @JsonProperty("risk_class") public String riskClass;
+        @JsonProperty("permit_token") public String permitToken;
+        @JsonProperty("permit_expires_at") public String permitExpiresAt;
+        public String outcome;
+        @JsonProperty("evidence_id") public String evidenceId;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private static class HeartbeatResponse {
         public String status;
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private static class GuardReportResponse {
+        public JsonNode received;
+        @JsonProperty("receipt_event_id") public String receiptEventId;
+        @JsonProperty("receipt_hash") public String receiptHash;
+        public JsonNode duplicate;
+        @JsonProperty("evidence_id") public String evidenceId;
     }
 }

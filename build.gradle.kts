@@ -1,9 +1,10 @@
 plugins {
     `java-library`
+    `maven-publish`
 }
 
-group = "ai.haltstate"
-version = "0.2.0"
+group = System.getenv("GROUP") ?: "ai.haltstate"
+version = System.getenv("VERSION") ?: "0.3.0-dev.3"
 
 repositories {
     mavenCentral()
@@ -11,8 +12,8 @@ repositories {
 
 dependencies {
     // Jackson for JSON processing
-    implementation("com.fasterxml.jackson.core:jackson-databind:2.15.2")
-    implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.15.2") // Java 8 Time support
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.22.1")
+    implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.22.1") // Java 8 Time support
 
     // SLF4J API only (let consumer choose impl)
     implementation("org.slf4j:slf4j-api:2.0.7")
@@ -25,8 +26,28 @@ dependencies {
 }
 
 java {
+    withSourcesJar()
     toolchain {
         languageVersion.set(JavaLanguageVersion.of(17))
+    }
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("mavenJava") {
+            from(components["java"])
+            artifactId = System.getenv("ARTIFACT") ?: "haltstate-sdk"
+            pom {
+                url.set("https://github.com/haltstate-ai/sdk-java")
+                scm { url.set("https://github.com/haltstate-ai/sdk-java") }
+                licenses {
+                    license {
+                        name.set("MIT")
+                        url.set("https://opensource.org/license/mit")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -39,5 +60,9 @@ task<JavaExec>("runVerify") {
     classpath = sourceSets["main"].runtimeClasspath
     environment("HALTSTATE_TENANT_ID", System.getenv("HALTSTATE_TENANT_ID"))
     environment("HALTSTATE_API_KEY", System.getenv("HALTSTATE_API_KEY"))
-    environment("HALTSTATE_BASE_URL", System.getenv("HALTSTATE_BASE_URL") ?: "http://localhost:7860")
+    doFirst {
+        require(!System.getenv("HALTSTATE_BASE_URL").isNullOrBlank()) {
+            "Set HALTSTATE_BASE_URL to the endpoint you intend to verify."
+        }
+    }
 }
